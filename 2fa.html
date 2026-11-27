@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>2FA Code Generator</title>
+<style>
+:root{
+  --bg:#f4f6fb; --card:#ffffff; --text:#1f2937; --muted:#6b7280;
+  --accent:#4f46e5; --accent-text:#ffffff; --border:#e5e7eb;
+  --ok:#059669; --warn:#d97706; --err:#dc2626; --input:#ffffff;
+  box-sizing:border-box;
+  padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0f172a; --card:#1e293b; --text:#f1f5f9; --muted:#94a3b8;
+    --accent:#818cf8; --accent-text:#0f172a; --border:#334155;
+    --ok:#34d399; --warn:#fbbf24; --err:#f87171; --input:#0f172a;
+    color-scheme:dark;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  display:flex;justify-content:center;padding:20px 14px}
+.card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);
+  border-radius:20px;padding:24px 20px;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,.08);align-self:flex-start}
+.mascot{font-size:64px;line-height:1;display:inline-block;animation:bob 2.4s ease-in-out infinite}
+@keyframes bob{0%,100%{transform:translateY(0) rotate(-6deg)}50%{transform:translateY(-8px) rotate(6deg)}}
+h1{font-size:22px;margin:8px 0 4px}
+.sub{color:var(--muted);font-size:14px;margin:0 0 18px}
+label{display:block;text-align:left;font-size:13px;color:var(--muted);margin-bottom:6px}
+input{width:100%;padding:14px;border-radius:12px;border:1.5px solid var(--border);background:var(--input);
+  color:var(--text);font-size:16px;font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:1px;outline:none}
+input:focus{border-color:var(--accent)}
+button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:12px;background:var(--accent);
+  color:var(--accent-text);font-size:17px;font-weight:700;cursor:pointer}
+button:active{transform:scale(.98)}
+button.ghost{background:transparent;color:var(--accent);border:1.5px solid var(--accent);margin-top:10px;font-size:15px}
+.err{color:var(--err);font-size:14px;margin-top:10px;min-height:18px}
+#result{display:none;margin-top:18px}
+.code{font-size:46px;font-weight:800;letter-spacing:8px;font-family:ui-monospace,Menlo,Consolas,monospace;
+  margin:6px 0;padding-left:8px;user-select:all}
+.bar{height:10px;border-radius:99px;background:var(--border);overflow:hidden;margin:12px 0 6px}
+.bar>div{height:100%;width:100%;background:var(--ok);border-radius:99px;transition:width .25s linear,background .3s}
+.timer{font-size:15px;font-weight:600}
+.note{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn);border-radius:10px;
+  padding:10px;font-size:13.5px;margin-top:12px;font-weight:600}
+.copied{color:var(--ok);font-size:14px;font-weight:600;min-height:20px;margin-top:6px}
+.tip{color:var(--muted);font-size:12px;margin-top:16px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="mascot"></div>
+  <h1>2FA Code Generator</h1>
+  <p class="sub"></p>
+
+  <label for="key">Secret Key (16 ya 32 characters)</label>
+  <input id="key" type="text" placeholder="JBSW Y3DP EHPK 3PXP" autocomplete="off" autocapitalize="characters" spellcheck="false">
+  <div class="err" id="err"></div>
+
+  <button id="go">Get Code</button>
+
+  <div id="result">
+    <div class="code" id="code">------</div>
+    <div class="copied" id="copied"></div>
+    <div class="bar"><div id="fill"></div></div>
+    <div class="timer" id="timer">30s</div>
+    <div class="note">⏱ Yeh code sirf 30 second ke liye valid hai. Time khatam hote hi naya code apne aap aa jayega.</div>
+    <button class="ghost" id="copyBtn"></button>
+  </div>
+
+  <p class="tip"></p>
+</div>
+
+<script>
+(function(){
+  var PERIOD = 30, DIGITS = 6;
+  var $ = function(id){ return document.getElementById(id); };
+  var secretBytes = null, lastCounter = -1, active = false, tick = null;
+
+  
+  function base32Decode(str){
+    var alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    str = str.replace(/[\s-]/g,"").replace(/=+$/,"").toUpperCase();
+    if(!str.length) throw new Error("");
+    var bits = "", out = [];
+    for(var i=0;i<str.length;i++){
+      var v = alpha.indexOf(str[i]);
+      if(v < 0) throw new Error("Key galat hai. Sirf A-Z aur 2-7 allowed hain.");
+      bits += ("00000"+v.toString(2)).slice(-5);
+    }
+    for(var j=0;j+8<=bits.length;j+=8) out.push(parseInt(bits.substr(j,8),2));
+    if(out.length < 10) throw new Error("Key bahut chhoti hai. Poori key paste karo.");
+    return new Uint8Array(out);
+  }
+
+  // ---- SHA-1 + HMAC (pure JS, har jagah chalta hai) ----
+  function rol(x,n){ return ((x<<n)|(x>>>(32-n)))>>>0; }
+  function sha1(msg){
+    var l = msg.length;
+    var buf = new Uint8Array(((l+9+63)>>6)<<6);
+    buf.set(msg); buf[l] = 0x80;
+    var dv = new DataView(buf.buffer);
+    dv.setUint32(buf.length-8, Math.floor(l*8/4294967296));
+    dv.setUint32(buf.length-4, (l*8)>>>0);
+    var h0=0x67452301,h1=0xEFCDAB89,h2=0x98BADCFE,h3=0x10325476,h4=0xC3D2E1F0;
+    var w = new Uint32Array(80);
+    for(var i=0;i<buf.length;i+=64){
+      var j;
+      for(j=0;j<16;j++) w[j]=dv.getUint32(i+j*4);
+      for(j=16;j<80;j++) w[j]=rol(w[j-3]^w[j-8]^w[j-14]^w[j-16],1);
+      var a=h0,b=h1,c=h2,d=h3,e=h4;
+      for(j=0;j<80;j++){
+        var f,k;
+        if(j<20){f=(b&c)|(~b&d);k=0x5A827999;}
+        else if(j<40){f=b^c^d;k=0x6ED9EBA1;}
+        else if(j<60){f=(b&c)|(b&d)|(c&d);k=0x8F1BBCDC;}
+        else{f=b^c^d;k=0xCA62C1D6;}
+        var t=(rol(a,5)+f+e+k+w[j])>>>0;
+        e=d;d=c;c=rol(b,30);b=a;a=t;
+      }
+      h0=(h0+a)>>>0;h1=(h1+b)>>>0;h2=(h2+c)>>>0;h3=(h3+d)>>>0;h4=(h4+e)>>>0;
+    }
+    var out = new Uint8Array(20), o = new DataView(out.buffer);
+    o.setUint32(0,h0);o.setUint32(4,h1);o.setUint32(8,h2);o.setUint32(12,h3);o.setUint32(16,h4);
+    return out;
+  }
+  function hmacSha1(key,msg){
+    if(key.length>64) key = sha1(key);
+    var k = new Uint8Array(64); k.set(key);
+    var ipad = new Uint8Array(64+msg.length), opad = new Uint8Array(64+20);
+    for(var i=0;i<64;i++){ ipad[i]=k[i]^0x36; opad[i]=k[i]^0x5c; }
+    ipad.set(msg,64);
+    opad.set(sha1(ipad),64);
+    return sha1(opad);
+  }
+
+  // ---- TOTP (RFC 6238) ----
+  function totp(secret, counter){
+    var msg = new Uint8Array(8), c = counter;
+    for(var i=7;i>=0;i--){ msg[i]=c&0xff; c=Math.floor(c/256); }
+    var h = hmacSha1(secret,msg);
+    var off = h[19]&0x0f;
+    var bin = ((h[off]&0x7f)<<24)|(h[off+1]<<16)|(h[off+2]<<8)|h[off+3];
+    return ("000000"+(bin%Math.pow(10,DIGITS))).slice(-DIGITS);
+  }
+
+  // ---- Copy ----
+  function copyText(text){
+    var done = function(ok){
+      $("copied").textContent = ok ? "" : "";
+    };
+    if(navigator.clipboard && window.isSecureContext){
+      navigator.clipboard.writeText(text).then(function(){done(true);},function(){done(fallback());});
+    } else { done(fallback()); }
+    function fallback(){
+      try{
+        var t=document.createElement("textarea");
+        t.value=text; t.style.position="fixed"; t.style.opacity="0";
+        document.body.appendChild(t); t.focus(); t.select();
+        var ok=document.execCommand("copy"); document.body.removeChild(t); return ok;
+      }catch(e){ return false; }
+    }
+  }
+
+  // ---- UI ----
+  function showCode(copy){
+    var now = Date.now()/1000;
+    var counter = Math.floor(now/PERIOD);
+    var code = totp(secretBytes, counter);
+    $("code").textContent = code.slice(0,3)+" "+code.slice(3);
+    $("code").dataset.raw = code;
+    lastCounter = counter;
+    if(copy) copyText(code);
+  }
+  function update(){
+    if(!active) return;
+    var now = Date.now()/1000;
+    if(Math.floor(now/PERIOD) !== lastCounter) showCode(true);
+    var left = PERIOD - (now % PERIOD);
+    var pct = (left/PERIOD)*100;
+    var fill = $("fill");
+    fill.style.width = pct+"%";
+    fill.style.background = left<=5 ? "var(--err)" : (left<=10 ? "var(--warn)" : "var(--ok)");
+    $("timer").textContent = "Valid: "+Math.ceil(left)+" ";
+  }
+
+  $("go").addEventListener("click", function(){
+    $("err").textContent = "";
+    try{
+      secretBytes = base32Decode($("key").value);
+    }catch(e){
+      $("err").textContent = e.message; $("result").style.display="none"; active=false; return;
+    }
+    $("result").style.display = "block";
+    active = true;
+    showCode(true);
+    update();
+    if(tick) clearInterval(tick);
+    tick = setInterval(update, 250);
+  });
+  $("key").addEventListener("keydown", function(e){ if(e.key==="Enter") $("go").click(); });
+  $("copyBtn").addEventListener("click", function(){ copyText($("code").dataset.raw || ""); });
+})();
+</script>
+</body>
+</html>
